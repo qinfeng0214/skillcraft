@@ -1,0 +1,10 @@
+.DS_Store
+.env*
+*.jsonl
+*.sqlite*
+*.db
+*.log
+*.pem
+*.key
+*.patch
+*.diff
