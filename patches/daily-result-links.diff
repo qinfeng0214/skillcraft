@@ -1,0 +1,72 @@
+--- a/wps.py
++++ b/wps.py
+@@ -210,2 +210,14 @@
+ 
++def result_links(value):
++    """Keep only direct document or commit links, one per line."""
++    commit = r"https://(?:ezone\.ksyun\.com/code/[\w.-]+(?:/[\w.-]+)+/-/history/commits|github\.com/[\w.-]+/[\w.-]+/commit|gitlab\.com/[\w.-]+(?:/[\w.-]+)+/-/commit)/[0-9a-fA-F]{40}"
++    document = r"https://(?:(?:www\.)?kdocs\.cn/l|(?:www\.)?wps\.cn/l|docs\.google\.com/(?:document|spreadsheets|presentation)/d)/[A-Za-z0-9_-]+(?:/edit)?"
++    links = {}
++    for line in (value or "").splitlines():
++        link = line.strip()
++        if re.fullmatch(commit, link) or re.fullmatch(document, link):
++            links[link] = None
++    return "\n".join(links) or "/"
++
++
+ def make_row(date, matter, detail, result, hours):
+@@ -216,3 +228,3 @@
+         "投入详情*": detail,
+-        "产出结果": result,
++        "产出结果": result_links(result),
+         "进度*": 1,
+@@ -229,2 +241,3 @@
+         raise ValueError("同批次投入详情重复")
++    rows = [dict(r, 产出结果=result_links(r.get("产出结果"))) for r in rows]
+     before = existing(date)
+@@ -237,3 +250,3 @@
+         if any(
+-            row["投入详情*"] == f.get("投入详情*") or (manual and sha in str(f.get("产出结果")))
++            row["投入详情*"] == f.get("投入详情*") or (manual and sha and sha in str(f.get("产出结果")))
+             for f in before
+--- a/daily.py
++++ b/daily.py
+@@ -267,3 +267,3 @@
+         row[HOURS] = total / 10
+-        row["产出结果"] = "\n".join(dict.fromkeys(line for r in parts for line in r["产出结果"].splitlines()))
++        row["产出结果"] = wps.result_links("\n".join(r["产出结果"] for r in parts))
+         result.append(row)
+@@ -327,3 +327,3 @@
+             text = f"【会议】{meeting['at']} 参加{subject}"
+-            result = f"WPS 参会记录，计入 {round(meeting['seconds'] / 60, 1)} 分钟"
++            result = "/"
+         else:
+@@ -344,3 +344,3 @@
+             ]
+-            result = "\n".join(links) or ("本地提交，未确认推送" if gs else "工作会话记录，未关联提交")
++            result = "\n".join(links) or "/"
+             hours = 0
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -31 +31,3 @@
+ 独立会议有明确业务依据时归对应业务事项，否则选「分享」。不选技术咨询、培训、管理会议或周例会。仅凭会议主题提到如何接入、提问或参会者姓名，不推断为业务咨询。短会仍按原规则并入相关工作。
++
++“产出结果”只填有证据的文档链接或 Git 提交链接，多条去重后每行一条。无有效链接统一填半角 /。不得填会议时长、会话说明、未推送提示或其他文字，不推测链接。只影响新录入，不回写历史数据。
+--- a/test_daily.py
++++ b/test_daily.py
+@@ -64,3 +64,3 @@
+         self.assertTrue(plan["review"])
+-        self.assertNotIn("https", rows[0]["产出结果"])
++        self.assertEqual(rows[0]["产出结果"], "/")
+         ev["S1"]["notes"][0][1] = "user"
+@@ -512,2 +512,10 @@
+ 
++    def test_result_links(self):
++        doc = "https://www.kdocs.cn/l/example"
++        git = "https://github.com/example/demo/commit/" + "a" * 40
++        for bad in ("", None, "WPS 参会记录，计入 15.6 分钟", "本地提交，未确认推送",
++                    "https://github.com/example/demo", "https://example.org/meeting"):
++            self.assertEqual(wps.result_links(bad), "/")
++        self.assertEqual(wps.result_links(f"/\n{doc}\n说明\n{git}\n{doc}"), f"{doc}\n{git}")
++
+     def test_filter(self):
