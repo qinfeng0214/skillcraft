@@ -1,0 +1,111 @@
+--- a/daily.py
++++ b/daily.py
+@@ -143,2 +143,6 @@
+     total = round((len(active) + len(attended)) / 360)
++    morning = sum(6*3600 <= t < 12*3600 for t in active)
++    afternoon = sum(13*3600 <= t < 20*3600 for t in active)
++    full_span = (morning >= 1800 and afternoon >= 1800
++                 and max(active) - min(active) + 1 >= 6*3600)
+     # Round the meeting subtotal once, including on meeting-only days.
+@@ -146,3 +150,18 @@
+     return dict(total=total, active=len(active), meetings=len(attended), fixed=fixed,
+-                credited=credited, points=sum(map(len, points.values())))
++                credited=credited, points=sum(map(len, points.values())), full_span=full_span)
++
++
++def reporting_budget(day, ev, leave, raw):
++    """Keep measured time separate from the approved reporting minimum."""
++    total = raw["total"]
++    if leave or day.year not in BREAKS or not working(day):
++        return raw, "请假、休息日或排班未核实，不补足。"
++    if total >= 85:
++        return raw, "按原始估算分配，不封顶。"
++    if not raw["full_span"]:
++        return raw, "全天活动证据不足，不补足。"
++    pushed = any(k.startswith("G") and v.get("pushed") for k, v in ev.items())
++    if raw["active"] < 3*3600 or not pushed:
++        return raw, "工作成果或非会议活动不足，不补足。"
++    return dict(raw, total=85, extra=85-total), "按活动推定全天出勤，采用 8.5h 标准分配。"
+ 
+@@ -189,3 +208,5 @@
+     base = sum(weights)
+-    scores = [budget["active"] * w + seconds * base for w, seconds in zip(weights, short)]
++    # Allocate the difference only to work, never scale short-call seconds.
++    work_seconds = budget["active"] + budget.get("extra", 0) * 360
++    scores = [work_seconds * w + seconds * base for w, seconds in zip(weights, short)]
+     for (index, _), amount in zip(work, apportion(scores, available)):
+@@ -374,6 +395,7 @@
+     ev, options, stats, leave = collect_day(day)
++    leave = leave or (wps.STORE / f"{day}.leave").exists()
+     if leave or day.year not in BREAKS or not working(day):
+-        reason = "日历提示休假" if leave else "休息日或年度排班未核实"
++        reason = "日历或本机标记提示休假" if leave else "休息日或年度排班未核实"
+         return summary(date, reason + "，不自动录入，请核对。", [], stats), "review"
+-    stats += " 非会议工时按相邻本人操作估算，不补足固定时长。"
++    stats += " 非会议活动按相邻本人操作估算。"
+     print(stats, flush=True)
+@@ -383,5 +405,7 @@
+         return summary(date, "仅有短会，待核对，不自动录入。", [], stats), "review"
+-    budget = estimate(ev)
+-    stats += (f" 脚本计时 {budget['total']/10:.1f}h（非会议活动 {budget['active']} 秒，"
+-              f"实际会议 {budget['meetings']} 秒）。")
++    raw = estimate(ev)
++    budget, reason = reporting_budget(day, ev, leave, raw)
++    stats += (f" 原始估算 {raw['total']/10:.1f}h（非会议活动 {raw['active']} 秒，"
++              f"实际会议 {raw['meetings']} 秒）。{reason}"
++              f"分配 {budget['total']/10:.1f}h，其中标准补足 {budget.get('extra', 0)/10:.1f}h。")
+     if not budget["total"]:
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -16,3 +16,7 @@
+ 
+-在调用 AI 前，由脚本按上海时间对同一仓库或项目的本人提交、用户工作消息时间点排序去重，只连接间隔不超过 30 分钟的操作。跨项目取活动区间并集，扣除会议覆盖时段，再加 WPS 本人实际参会秒数。全天合计只取整一次到 0.1h，固定总量，不设工时目标。会议重叠只去重，不因重叠拦截整天。WPS 无分段数据时按首次入会起算实际时长估算，优先计独立会议，同类先开始的优先。仅用去重后的秒数分配短会，完全覆盖或取整无独立工时的会议不另列。AI 仅归纳实际成果并提供相对权重，脚本固定独立会议时长，按权重和短会归属用最大余数法分配剩余的 0.1h 单位。重试、合并、改权重均不得重新计时或改变总数。开发、修复、测试按同事项成果合并，短于 10 分钟的会议并入相关工作。无独立工时的成果并入相关正工时项，无法归入的仅作核对备注。含独立会议和手动补录每天最多 8 条，不允许零工时、跨事项拼接、遗漏或重复。无证据跳过，不足时留待核对。不要以邀请、自动任务、计划或他人提交代替工作结果。
++在调用 AI 前，由脚本按上海时间对同一仓库或项目的本人提交、用户工作消息时间点排序去重，只连接间隔不超过 30 分钟的操作。跨项目取活动区间并集，扣除会议覆盖时段，再加 WPS 本人实际参会秒数。全天原始估算只取整一次到 0.1h，独立保留原值。
++
++已核实排班的工作日，无 WPS 请假提示、无本地日报目录 YYYY-MM-DD.leave 标记，且去重后的非会议活动在 06:00–12:00 和 13:00–20:00 各至少 30 分钟、全天跨度至少 6 小时、累计至少 3 小时，并有本人已推送提交时，按活动推定全天出勤且证据充分。这是推定，无法排除未同步假期。符合条件时按原始估算与 8.5h 的较大值分配，差额只分给工作项。其余情况不补足。原始估算、补足量和分配总量分别列明，AI 不得改变脚本确定的分配总量。
++
++会议重叠只去重，不因重叠拦截整天。WPS 无分段数据时按首次入会起算实际时长估算，优先计独立会议，同类先开始的优先。仅用去重后的秒数分配短会，完全覆盖或取整无独立工时的会议不另列。AI 仅归纳实际成果并提供相对权重，脚本固定独立会议时长，按权重和短会归属用最大余数法分配剩余的 0.1h 单位。重试、合并、改权重均不得重新计时或改变总数。开发、修复、测试按同事项成果合并，短于 10 分钟的会议并入相关工作。无独立工时的成果并入相关正工时项，无法归入的仅作核对备注。含独立会议和手动补录每天最多 8 条，不允许零工时、跨事项拼接、遗漏或重复。无证据跳过，不足时留待核对。不要以邀请、自动任务、计划或他人提交代替工作结果。
+ 
+--- a/test_daily.py
++++ b/test_daily.py
+@@ -447,2 +447,40 @@
+ 
++    def test_reporting_minimum(self):
++        day = dt.date(2026,12,30)
++        ev = {"G1":{"pushed":True}}
++        for measured, expected in [(54,85), (85,85), (94,94)]:
++            raw = dict(total=measured, full_span=True, active=13115, fixed={"M1":16})
++            budget, _ = daily.reporting_budget(day,ev,False,raw)
++            self.assertEqual((raw["total"],budget["total"]), (measured,expected))
++            self.assertEqual(budget["fixed"],raw["fixed"])
++            self.assertEqual(budget.get("extra",0),expected-measured)
++
++    def test_no_floor_without_evidence_or_attendance(self):
++        day = dt.date(2026,12,30)
++        ev = {"G1":{"pushed":True}}
++        raw = dict(total=54,full_span=True,active=13115)
++        for date, evidence, leave, timer in [
++            (day,ev,True,raw), (dt.date(2027,1,1),ev,False,raw),
++            (dt.date(2028,1,3),ev,False,raw), (day,{},False,raw),
++            (day,ev,False,dict(raw,full_span=False)),
++            (day,ev,False,dict(raw,active=10799)),
++            (day,{},False,dict(raw,total=0,active=0,full_span=False)),
++        ]:
++            self.assertEqual(daily.reporting_budget(date,evidence,leave,timer)[0],timer)
++
++    def test_full_day_uses_only_nonmeeting_activity(self):
++        ev = {"S1":{"activity":[9*3600,9*3600+1800,16*3600,16*3600+1800]}}
++        self.assertTrue(daily.estimate(ev)["full_span"])
++        ev["M1"] = {"at":"16:00","seconds":1800}
++        self.assertFalse(daily.estimate(ev)["full_span"])
++        self.assertFalse(daily.estimate({})["full_span"])
++
++    def test_leave_marker_blocks_automatic_write(self):
++        (self.base / "2026-12-30.leave").touch()
++        with (patch.object(wps,"schema"), patch.object(wps,"existing",return_value=[]),
++              patch.object(daily,"collect_day",return_value=({"G1":{}}, {}, "",False)),
++              patch.object(wps,"publish") as publish):
++            self.assertEqual(daily.run(dt.date(2026,12,30),True)[1],"review")
++            publish.assert_not_called()
++
+     def test_filter(self):
