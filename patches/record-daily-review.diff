@@ -1,0 +1,204 @@
+--- a/daily.py
++++ b/daily.py
+@@ -57,3 +57,3 @@
+     safe = {k: {f: v for f, v in x.items() if f not in ("sha", "pushed", "activity", "until", "second", "start_second", "end_second")} for k, x in evidence.items()}
+-    nlong = sum(k.startswith("M") and v["seconds"] >= 600 for k, v in evidence.items())
++    nlong = sum(k.startswith("M") and v.get("original_seconds", v["seconds"]) >= 600 for k, v in evidence.items())
+     prompt = (
+@@ -111,3 +111,3 @@
+     points, busy, attended, fixed = {}, set(), set(), {}
+-    overlap = False
++    credited = {}
+     for key, item in ev.items():
+@@ -120,2 +120,5 @@
+                       for k,v in ev.items() if k.startswith("M"))
++    # Prefer independent meetings over short calls. Use first join plus
++    # attendance duration as a proxy when WPS omits individual join segments.
++    meetings.sort(key=lambda row: row[2]["seconds"] < 600)
+     for start, key, item in meetings:
+@@ -126,3 +129,2 @@
+         span = set(range(start, end))
+-        overlap |= bool(span & busy)
+         busy.update(span)
+@@ -130,3 +132,4 @@
+         attended.update(actual)
+-        if seconds >= 600:
++        credited[key] = len(actual)
++        if seconds >= 600 and actual:
+             fixed[key] = len(actual)
+@@ -143,3 +146,18 @@
+     return dict(total=total, active=len(active), meetings=len(attended), fixed=fixed,
+-                review=overlap, points=sum(map(len, points.values())))
++                credited=credited, points=sum(map(len, points.values())))
++
++
++def credited_evidence(ev, budget):
++    """Keep original long/short classification. Never credit a second twice."""
++    result = ev.copy()
++    removed = 0
++    for key, seconds in budget["credited"].items():
++        item = ev[key]
++        removed += item["seconds"] - seconds
++        if not seconds or budget["fixed"].get(key) == 0:
++            del result[key]
++        elif seconds != item["seconds"]:
++            result[key] = dict(item, seconds=seconds, original_seconds=item["seconds"])
++    note = f" 按参会时段估算去重 {removed} 秒，完全覆盖或取整为零的会议不另列。" if removed else ""
++    return result, note
+ 
+@@ -247,6 +265,4 @@
+         budget = estimate(ev)
+-    if budget["review"]:
+-        plan["review"] = True
+     used = set()
+-    long = {k for k, v in ev.items() if k.startswith("M") and v["seconds"] >= 600}
++    long = set(budget["fixed"]) & ev.keys()
+     rows, work, details = [], [], set()
+@@ -285,3 +301,3 @@
+             text = f"【会议】{meeting['at']} 参加{subject}"
+-            result = f"WPS 参会记录，实际 {round(meeting['seconds'] / 60, 1)} 分钟"
++            result = f"WPS 参会记录，计入 {round(meeting['seconds'] / 60, 1)} 分钟"
+         else:
+@@ -370,4 +386,6 @@
+               f"实际会议 {budget['meetings']} 秒）。")
+-    if not budget["total"] or budget["review"] or any(not n for n in budget["fixed"].values()):
+-        return summary(date, "工时不足或参会时段重叠，待核对。", [], stats), "review"
++    if not budget["total"]:
++        return summary(date, "工时不足，待核对。", [], stats), "review"
++    ev, note = credited_evidence(ev, budget)
++    stats += note
+     try:
+@@ -447,17 +465,48 @@
+         body = report.splitlines()[2] + " " + report.splitlines()[-1]
+-        subprocess.run(
+-            [
+-                "/usr/bin/osascript",
+-                "-e",
+-                "on run argv",
+-                "-e",
+-                "display notification (item 1 of argv) with title (item 2 of argv)",
+-                "-e",
+-                "end run",
+-                body,
+-                title,
+-            ],
+-            check=False,
+-        )
++        if status or outcome == "review":
++            title = "日报待核查 · " + str(day)
++            body = report.splitlines()[2] + " 请查看本地日报记录。"
++        notify(title, body)
+     return status
++
++
++def notify(title, body):
++    return subprocess.run(
++        [
++            "/usr/bin/osascript",
++            "-e",
++            "on run argv",
++            "-e",
++            "display notification (item 1 of argv) with title (item 2 of argv)",
++            "-e",
++            "end run",
++            body,
++            title,
++        ],
++        check=False,
++    ).returncode == 0
++
++
++def remind_reviews(today):
++    # Read-only reconciliation. Never retry a write from a reminder.
++    for marker in sorted(wps.STORE.glob("????-??-??.schedule")):
++        if marker.read_text().strip() != "review":
++            continue
++        day = target(dt.date.fromisoformat(marker.stem))
++        if not day or dt.datetime.fromtimestamp(marker.stat().st_mtime, TZ).date() >= today:
++            continue
++        stamp = marker.with_suffix(".reminded")
++        if stamp.exists() and stamp.read_text().strip() == str(today):
++            continue
++        try:
++            if not (wps.STORE / f"{day}.pending").exists() and wps.existing(day.strftime("%Y/%m/%d")):
++                marker.write_text("existing\n")
++                continue
++        except (RuntimeError, OSError, ValueError):
++            pass  # Unknown remote state is not a reason to write or suppress a reminder.
++        report = wps.STORE / f"{day}.md"
++        lines = report.read_text().splitlines() if report.exists() else []
++        reason = lines[2] if len(lines) > 2 else "请核对本人当日记录。"
++        if notify(f"日报仍待核查 · {day}", reason + " 本次仅提醒，未补录。"):
++            stamp.write_text(str(today))
+ 
+@@ -471,2 +520,3 @@
+         if not slots:
++            remind_reviews(dt.datetime.now(TZ).date())
+             return status
+--- a/prompt.md
++++ b/prompt.md
+@@ -4,3 +4,3 @@
+ G 是本人非合并提交，按同一业务目标合并小提交，每个 G 必须恰好使用一次。有 matter 的 G 必须沿用对应 ID。S 是同日工作会话，用于理解背景、评审、排障、设计和没有提交的实质性工作；跨工具重复讨论只算一次。仅有提问或计划不算完成。为每项工作选取直接相关的会话 S 引用。存在会话时至少用一条相关 S，确实不相关则 review 为 true。所有证据 ID 不可重复。
+-M 是本人实际参会。seconds >= 600 的每场会议必须单独一项且 ids 中只有该 M，不写时长和会议前缀，内容以主题为准，不猜测会议结论。短会按主题、时间并入相关工作。每个短会 ID 必须出现一次，不可单列。匿名会议可写“项目工作沟通与协作”，不用人名，结合时段、当日工作和已知项目选事项。不同会议详情避免重复。
++M 是本人实际参会。按 original_seconds（缺省取 seconds）>= 600 判定独立会议，seconds 为已去重计入时长。每场独立会议必须单独一项且 ids 中只有该 M，不写时长和会议前缀，内容以主题为准，不猜测会议结论。短会按主题、时间并入相关工作。每个短会 ID 必须出现一次，不可单列。匿名会议可写“项目工作沟通与协作”，不用人名，结合时段、当日工作和已知项目选事项。不同会议详情避免重复。
+ 明细严格限制每项 30 到 90 字。同一业务目标的开发、修复和测试合为一条，叙述交付结果。所有条目含独立会议最多 8 条。按各项实质性工作投入给出相对整数权重 weight，不含会议时间，不得决定总工时。只使用给定事项 ID。不能确认工作归属、证据不足或疑似休假或只有零碎聊天时 review 为 true。不要输出原始会话、凭据、姓名、链接、证据编号到 detail 中。不要虚构进度、发布或验证。
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -16,3 +16,5 @@
+ 
+-在调用 AI 前，由脚本按上海时间对同一仓库或项目的本人提交、用户工作消息时间点排序去重，只连接间隔不超过 30 分钟的操作。跨项目取活动区间并集，扣除会议覆盖时段，再加 WPS 本人实际参会秒数。全天合计只取整一次到 0.1h，固定总量，不设工时目标。重叠会议需核对。AI 仅归纳实际成果并提供相对权重，脚本固定独立会议时长，按权重和短会归属用最大余数法分配剩余的 0.1h 单位。重试、合并、改权重均不得重新计时或改变总数。开发、修复、测试按同事项成果合并，短于 10 分钟的会议并入相关工作。无独立工时的成果并入相关正工时项，无法归入的仅作核对备注。含独立会议和手动补录每天最多 8 条，不允许零工时、跨事项拼接、遗漏或重复。无证据跳过，不足时留待核对。不要以邀请、自动任务、计划或他人提交代替工作结果。
++在调用 AI 前，由脚本按上海时间对同一仓库或项目的本人提交、用户工作消息时间点排序去重，只连接间隔不超过 30 分钟的操作。跨项目取活动区间并集，扣除会议覆盖时段，再加 WPS 本人实际参会秒数。全天合计只取整一次到 0.1h，固定总量，不设工时目标。会议重叠只去重，不因重叠拦截整天。WPS 无分段数据时按首次入会起算实际时长估算，优先计独立会议，同类先开始的优先。仅用去重后的秒数分配短会，完全覆盖或取整无独立工时的会议不另列。AI 仅归纳实际成果并提供相对权重，脚本固定独立会议时长，按权重和短会归属用最大余数法分配剩余的 0.1h 单位。重试、合并、改权重均不得重新计时或改变总数。开发、修复、测试按同事项成果合并，短于 10 分钟的会议并入相关工作。无独立工时的成果并入相关正工时项，无法归入的仅作核对备注。含独立会议和手动补录每天最多 8 条，不允许零工时、跨事项拼接、遗漏或重复。无证据跳过，不足时留待核对。不要以邀请、自动任务、计划或他人提交代替工作结果。
++
++定时任务遇到待核查时立即发本机通知。自次日起，登录、唤醒或定时检查时按日报日期每天最多再提醒一次。正式表已有本人记录且无 pending 时停止重复提醒。提醒不补写，预览不发通知。
+ 
+--- a/test_daily.py
++++ b/test_daily.py
+@@ -292,3 +292,47 @@
+         self.assertEqual(timer["meetings"],1200)
+-        self.assertTrue(timer["review"])
++        self.assertEqual(timer["credited"], {"M1":900, "M2":300})
++
++    def test_overlap_does_not_block_draft(self):
++        ev = {"M1":{"at":"10:00","seconds":1800,"subject":"项目会议"},
++              "M2":{"at":"10:05","seconds":180,"subject":"短会"},
++              "M3":{"at":"10:00","seconds":1800,"subject":"重复会议"},
++              "M4":{"at":"10:28","seconds":300,"subject":"沟通"}}
++        timer = daily.estimate(ev)
++        clean, note = daily.credited_evidence(ev, timer)
++        self.assertEqual(timer["meetings"],1980)
++        self.assertEqual(set(clean), {"M1","M4"})
++        self.assertEqual(clean["M4"]["seconds"],180)
++        self.assertEqual(ev["M4"]["seconds"],300)
++        self.assertIn("2100 秒",note)
++        ev.pop("M4")
++        plan = {"items":[{"ids":["M1"],"detail":"项目会议","matter":"A"}],"review":False}
++        with (patch.object(wps,"schema"), patch.object(wps,"existing",return_value=[]),
++              patch.object(daily,"collect_day",return_value=(ev,{"A":"会议"},"",False)),
++              patch.object(daily,"propose",return_value=plan),patch.object(wps,"publish") as publish):
++            self.assertEqual(daily.run(dt.date(2026,12,25),True)[1],"published")
++            publish.assert_called_once()
++
++    def test_review_reminders_are_read_only(self):
++        marker = self.base / "2026-12-28.schedule"
++        marker.write_text("review")
++        today = dt.datetime.now(daily.TZ).date()
++        with (patch.object(wps,"existing",side_effect=[[],[self.row]]),
++              patch.object(daily,"notify",return_value=True) as notify,
++              patch.object(wps,"publish") as publish):
++            for n in (0,1,1,2):
++                daily.remind_reviews(today + dt.timedelta(days=n))
++            notify.assert_called_once()
++            publish.assert_not_called()
++            self.assertEqual(marker.read_text().strip(),"existing")
++
++    def test_review_notification_only_for_schedule(self):
++        report = "# 日报\n\n待核对\n"
++        day = dt.date(2026,12,25)
++        with (patch.object(daily,"run",return_value=(report,"review")),
++              patch.object(daily,"notify") as notify):
++            daily.process_day(day,False)
++            notify.assert_not_called()
++            daily.process_day(day,True,dt.date(2026,12,28))
++            notify.assert_called_once()
++            self.assertIn("待核查",notify.call_args.args[0])
+ 
